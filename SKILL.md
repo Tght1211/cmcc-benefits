@@ -62,18 +62,29 @@ SQLite history**.
      month, if remaining data is already plentiful AND the coupon expiry extends
      into next month, hold it until the 1st of next month to avoid month-end
      forfeiture.
-   - **Daily pack coupons (`daily_pack`, e.g. 500MB/1GB 日包)**: Valid **only on
-     the day of activation (until 23:59)**. Instead of holding all daily packs
-     until the last day and dumping them all at once, `plan-coupons` runs an
-     **earliest-expiry-first daily pacing scheduler** capped at
-     `daily_pack_cap_gb` per day (default **1.0 GB/day**, configurable per
-     account via `account-set --daily-cap-gb` or in the Web console):
-     - Packs assigned to **today** (within remaining daily cap after subtracting
-       daily packs already redeemed today) enter `batch_redeem_now` as
-       `PACED_USE_TODAY` or `URGENT_USE_TODAY` and are redeemed today.
-     - Packs assigned to **future days** enter `hold_list` as `SCHEDULED_LATER`
-       with an explicit `scheduled_date`, and the full multi-day plan is
-       returned in `daily_pack_schedule`.
+   - **Daily pack coupons (`daily_pack`, e.g. 500MB/1GB/2GB 日包)**: Valid **only
+     on the day of activation (until 23:59)**. Instead of locking to a fixed
+     1 GB/2 GB cap, `plan-coupons` runs a **dynamic adaptive receding-horizon
+     scheduler** (`daily_pack_mode = 'auto'` by default, with no arbitrary
+     1 GB / 2 GB ceiling):
+     - **Usage demand (`usage_target_gb`)**: Blends recent 7-day average burn
+       and latest day's burn (`0.65 * avg + 0.35 * last`), automatically lifting
+       by +15% when monthly surplus is tight (`< 1.5 GB` or `< 3 GB` left) or
+       by full daily shortfall when a month-end deficit is projected.
+     - **Expiring-pack burn-down pressure (`expiry_pressure_gb`)**: Computes
+       the Earliest-Deadline-First prefix-maximum rate across all upcoming
+       expiry windows (`total_due_within_window / window_days`), smoothly
+       spreading expiring daily packs across remaining days so nothing piles up
+       and goes to waste on the final day.
+     - Today's dynamic target is `max(usage_target_gb, expiry_pressure_gb)` (and
+       each future day recalculates its own receding-horizon target). Users can
+       still opt into a manual fixed cap via `account-set --daily-cap-gb <N>` or
+       revert anytime via `--daily-mode auto` / `--daily-cap-gb 0`.
+     - Packs assigned to **today** enter `batch_redeem_now` as
+       `PACED_USE_TODAY` or `URGENT_USE_TODAY` and are redeemed today; packs
+       assigned to **future days** enter `hold_list` as `SCHEDULED_LATER` with
+       an explicit `scheduled_date` and per-day `target_gb` in
+       `daily_pack_schedule`.
 5. **Always turn off screen to save battery & protect OLED**: Always finish every
    run (even on error, interruption, or expired login) with `cmcc_device.py sleep`,
    which force-stops China Mobile, turns off the screen, and verifies
@@ -174,7 +185,7 @@ Inspect `/tmp/cmcc_wangling.png` with `read_file` under **月月领权益 → 2G
    python3 <SKILL_DIR>/scripts/cmcc_ledger.py plan-coupons --account default
    ```
 2. For each coupon in `batch_redeem_now` (all ready `monthly_pool` & `free_bill`
-   packs + today's paced `daily_pack` quota ≤ `daily_pack_cap_gb`), unless the
+   packs + today's dynamically paced `daily_pack` quota), unless the
    anti-spam circuit breaker was already tripped:
    - Sort `我的卡券` by `即将失效` (`tap 782 395`) and dismiss the right-side
      floating ad widget if present (`find-tap --text "close_btn_bottom"`), so it
@@ -212,7 +223,7 @@ Present a clear Chinese morning brief covering:
 2. **流量观测与预估**：当前剩余通用流量（GB）、昨日消耗、近 7 日日均消耗、月底预计结余/缺口告警
 3. **今日核销结果与日包错峰排期**（依据实际执行结果与 `plan-coupons` 输出）：
    - **今日已核销清单**（月包即用 + 今日日包配额）与仍待核销项（如收码超时）
-   - **未来日包错峰排期**（按 `daily_pack_schedule`，展示每日 ≤ 1.0 GB 的具体安排）
+   - **未来日包错峰排期**（按 `daily_pack_schedule` 与动态日目标，展示驱动原因及每日具体安排）
 
 ## Account Setup, History & Cross-Device Migration
 

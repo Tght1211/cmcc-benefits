@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DEFAULT_DB_PATH = Path(
     os.environ.get(
         "CMCC_BENEFITS_DB",
@@ -101,7 +101,7 @@ def default_validity_rule(coupon_type: str) -> str:
     return {
         "monthly_pool": "激活后进入当月通用流量池（领到即用；跨月临月底且流量富余时可留到下月）",
         "free_bill": "免充值免费话费兑换券（直接兑换到账，领到即用）",
-        "daily_pack": "仅激活当天 23:59 前有效（按过期时间与每日上限错峰排期）",
+        "daily_pack": "仅激活当天 23:59 前有效（按流量消耗与临期压力动态错峰排期）",
         "short_pack": "激活后按短期天数有效（按需或临期使用）",
         "bill_coupon": "话费充值满减/加赠券（需充值才可用，不自动消费）",
         "other": "按卡券说明使用",
@@ -137,7 +137,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             phone_masked TEXT NOT NULL DEFAULT '',
             preferred_device TEXT NOT NULL DEFAULT '',
             fallback_device TEXT NOT NULL DEFAULT '',
-            daily_pack_cap_gb REAL NOT NULL DEFAULT 1.0,
+            daily_pack_mode TEXT NOT NULL DEFAULT 'auto',
+            daily_pack_cap_gb REAL NOT NULL DEFAULT 0.0,
             notes TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -219,12 +220,26 @@ def init_schema(conn: sqlite3.Connection) -> None:
         """
     )
 
-    # Smooth v1 -> v2 -> v4 migration for existing databases
-    _ensure_column(conn, "accounts", "daily_pack_cap_gb", "REAL NOT NULL DEFAULT 1.0")
+    row_ver = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    prev_ver = int(row_ver["value"]) if (row_ver and str(row_ver["value"]).isdigit()) else 0
+
+    # Smooth v1 -> v2 -> v4 -> v5 migration for existing databases
+    _ensure_column(conn, "accounts", "daily_pack_mode", "TEXT NOT NULL DEFAULT 'auto'")
+    _ensure_column(conn, "accounts", "daily_pack_cap_gb", "REAL NOT NULL DEFAULT 0.0")
     _ensure_column(conn, "coupons", "coupon_type", "TEXT NOT NULL DEFAULT 'monthly_pool'")
     _ensure_column(conn, "coupons", "amount_gb", "REAL")
     _ensure_column(conn, "coupons", "validity_rule", "TEXT NOT NULL DEFAULT ''")
     _ensure_column(conn, "coupons", "status", "TEXT NOT NULL DEFAULT 'active'")
+
+    # Upgrade legacy v4 accounts using the old hardcoded 1.0 GB default into dynamic auto mode
+    if prev_ver < 5:
+        conn.execute(
+            """
+            UPDATE accounts
+            SET daily_pack_mode = 'auto', daily_pack_cap_gb = 0.0
+            WHERE daily_pack_cap_gb IS NULL OR ABS(daily_pack_cap_gb - 1.0) < 1e-6 OR daily_pack_cap_gb <= 0
+            """
+        )
 
     # Backfill v1 coupon rows cleanly
     rows = conn.execute("SELECT id, coupon_name, coupon_type, amount_gb, validity_rule, redeemed, status, notes FROM coupons").fetchall()
@@ -274,15 +289,16 @@ def upsert_coupon_row(
     vrule = validity_rule or default_validity_rule(ctype)
     st = "redeemed" if redeemed else status
 
-    # Prevent wallet_sync from duplicating an already-tracked active coupon with the same name & expiry
+    # Prevent wallet_sync from duplicating an already-tracked active coupon with the same name & expiry date
     if source == "wallet_sync" and expires_at:
+        exp_day = expires_at.strip()[:10]
         dup = conn.execute(
             """
             SELECT id FROM coupons
-            WHERE account_label = ? AND coupon_name = ? AND expires_at = ? AND redeemed = 0 AND status != 'expired'
+            WHERE account_label = ? AND coupon_name = ? AND substr(expires_at, 1, 10) = ? AND redeemed = 0 AND status != 'expired'
             ORDER BY id ASC LIMIT 1
             """,
-            (account, coupon_name, expires_at),
+            (account, coupon_name, exp_day),
         ).fetchone()
         if dup:
             conn.execute(
@@ -412,16 +428,96 @@ def compute_traffic_forecast(conn: sqlite3.Connection, account: str, ref_date: d
     }
 
 
-def get_daily_pack_cap_gb(conn: sqlite3.Connection, account: str, override: Optional[float] = None) -> float:
-    if override is not None and override > 0:
-        return round(float(override), 4)
+def get_daily_pack_setting(
+    conn: sqlite3.Connection,
+    account: str,
+    override: Optional[float] = None,
+) -> Tuple[str, Optional[float]]:
+    """Return (mode, fixed_cap_gb) where mode is 'dynamic' or 'fixed'."""
+    if override is not None:
+        val = round(float(override), 4)
+        if val <= 0:
+            return ("dynamic", None)
+        return ("fixed", val)
     row = conn.execute(
-        "SELECT daily_pack_cap_gb FROM accounts WHERE account_label = ?",
+        "SELECT daily_pack_mode, daily_pack_cap_gb FROM accounts WHERE account_label = ?",
         (account,),
     ).fetchone()
-    if row and row["daily_pack_cap_gb"] is not None and float(row["daily_pack_cap_gb"]) > 0:
-        return round(float(row["daily_pack_cap_gb"]), 4)
-    return 1.0
+    if row:
+        mode_raw = str(row["daily_pack_mode"] or "auto").strip().lower()
+        cap_raw = float(row["daily_pack_cap_gb"] or 0.0)
+        if mode_raw == "fixed" and cap_raw > 0:
+            return ("fixed", round(cap_raw, 4))
+    return ("dynamic", None)
+
+
+def compute_usage_daily_target(forecast: Dict[str, Any]) -> Tuple[float, float, str]:
+    """Compute (expected_daily_burn_gb, usage_target_gb, usage_state_desc) from live traffic telemetry."""
+    avg_daily = forecast.get("avg_daily_gb")
+    last_day = forecast.get("last_day_used_gb")
+    remaining_gb = forecast.get("remaining_gb")
+    days_left = max(1, int(forecast.get("days_left_in_month") or 1))
+    projected_surplus = forecast.get("projected_surplus_gb")
+    can_last = forecast.get("can_last_month")
+
+    if avg_daily is not None and last_day is not None:
+        expected_burn = round(0.65 * float(avg_daily) + 0.35 * float(last_day), 4)
+    elif avg_daily is not None:
+        expected_burn = round(float(avg_daily), 4)
+    elif last_day is not None:
+        expected_burn = round(float(last_day), 4)
+    else:
+        expected_burn = 1.0
+
+    if can_last is False and projected_surplus is not None:
+        shortfall_per_day = abs(float(projected_surplus)) / days_left
+        usage_target = max(expected_burn * 1.25, expected_burn + shortfall_per_day)
+        usage_state = "月度流量预计缺口，主动提高日包承接比例"
+    elif (remaining_gb is not None and float(remaining_gb) < 3.0) or (
+        projected_surplus is not None and float(projected_surplus) < 1.5
+    ):
+        usage_target = expected_burn * 1.15
+        usage_state = "月度结余偏紧，适度上浮日包额度以保护通用流量"
+    else:
+        usage_target = expected_burn
+        usage_state = "按近期真实日均消耗动态匹配"
+
+    usage_target = round(max(0.5, usage_target), 4)
+    return (round(expected_burn, 4), usage_target, usage_state)
+
+
+def compute_expiry_pressure_from_day(
+    day_offset: int,
+    day_used_gb: float,
+    unplaced_items: List[Dict[str, Any]],
+) -> Tuple[float, int, float]:
+    """
+    Earliest-Deadline-First prefix maximum burn-down rate starting at `day_offset`.
+    Returns (max_rate_gb_per_day, driving_window_days, driving_volume_gb).
+    """
+    relevant: List[Tuple[int, float]] = []
+    for it in unplaced_items:
+        exp_off = it["days_to_expire"] if it["days_to_expire"] is not None else 30
+        exp_off = max(0, int(exp_off))
+        if exp_off >= day_offset:
+            relevant.append((exp_off, float(it.get("amount_gb") or 0.5)))
+
+    if not relevant:
+        return (0.0, 0, 0.0)
+
+    horizons = sorted({exp_off for exp_off, _ in relevant})
+    best_rate = 0.0
+    best_window = 0
+    best_vol = 0.0
+    for h in horizons:
+        window_days = max(1, h - day_offset + 1)
+        vol = round(day_used_gb + sum(amt for exp_off, amt in relevant if exp_off <= h), 4)
+        rate = vol / window_days
+        if rate > best_rate + 1e-9:
+            best_rate = rate
+            best_window = window_days
+            best_vol = vol
+    return (round(best_rate, 4), best_window, round(best_vol, 4))
 
 
 def evaluate_coupons(
@@ -435,9 +531,9 @@ def evaluate_coupons(
     remaining_gb = forecast["remaining_gb"]
     can_last_month = forecast["can_last_month"]
     projected_surplus = forecast["projected_surplus_gb"]
-    cap_gb = get_daily_pack_cap_gb(conn, account, daily_cap_gb)
+    policy_mode, fixed_cap_gb = get_daily_pack_setting(conn, account, daily_cap_gb)
 
-    # Track daily packs already redeemed today so repeated runs never exceed the daily cap
+    # Track daily packs already redeemed today so repeated runs account for today's usage
     redeemed_today_rows = conn.execute(
         """
         SELECT amount_gb FROM coupons
@@ -548,9 +644,7 @@ def evaluate_coupons(
                 item["reason"] = "短期包按激活后天数计算，目前流量充裕，可暂存待需用或临期再开。"
                 hold_list.append(item)
 
-    # Smart daily-pack pacing scheduler:
-    # Sort earliest expiry first, then larger packs first (first-fit decreasing within same expiry)
-    # so daily packs spread evenly across days up to cap_gb/day instead of dumping all on the last day.
+    # Sort daily packs earliest expiry first, then larger packs first (first-fit decreasing within same expiry)
     daily_candidates.sort(
         key=lambda x: (
             x["days_to_expire"] if x["days_to_expire"] is not None else 999,
@@ -559,37 +653,89 @@ def evaluate_coupons(
         )
     )
 
+    # Compute dynamic daily target from live usage + expiring daily-pack burn-down pressure
+    expected_burn_gb, usage_target_gb, usage_state_desc = compute_usage_daily_target(forecast)
+    expiry_pressure_gb, exp_win_days, exp_vol_gb = compute_expiry_pressure_from_day(
+        0, redeemed_daily_today_gb, daily_candidates
+    )
+
+    if policy_mode == "fixed" and fixed_cap_gb is not None:
+        cap_gb = fixed_cap_gb
+        driver = "fixed"
+        pressure_reason = (
+            f"固定上限模式：{cap_gb:.2f} GB/天（当前动态参考：流量需求 {usage_target_gb:.2f} GB/天，"
+            f"临期日包均摊 {expiry_pressure_gb:.2f} GB/天）"
+        )
+    else:
+        policy_mode = "dynamic"
+        cap_gb = round(max(usage_target_gb, expiry_pressure_gb), 4)
+        if expiry_pressure_gb > usage_target_gb + 1e-6:
+            driver = "expiry_pressure"
+            pressure_reason = (
+                f"动态自适应（临期日包均摊主导）：未来 {exp_win_days} 天内共有 {exp_vol_gb:.2f} GB 日包到期，"
+                f"日均需消化 {expiry_pressure_gb:.2f} GB（高于流量需求 {usage_target_gb:.2f} GB/天）"
+            )
+        else:
+            driver = "usage"
+            exp_note = f"；临期日包均摊 {expiry_pressure_gb:.2f} GB/天" if daily_candidates else ""
+            pressure_reason = (
+                f"动态自适应（流量消耗主导）：估算日耗 {expected_burn_gb:.2f} GB/天（{usage_state_desc}），"
+                f"目标 {usage_target_gb:.2f} GB/天{exp_note}"
+            )
+
     day_buckets: Dict[int, Dict[str, Any]] = {
-        0: {"used_gb": redeemed_daily_today_gb, "items": []}
+        0: {"used_gb": redeemed_daily_today_gb, "target_gb": cap_gb, "items": []}
     }
 
     def _get_bucket(offset: int) -> Dict[str, Any]:
         if offset not in day_buckets:
-            day_buckets[offset] = {"used_gb": 0.0, "items": []}
+            day_buckets[offset] = {"used_gb": 0.0, "target_gb": 0.0, "items": []}
         return day_buckets[offset]
 
-    for item in daily_candidates:
+    def _day_target(offset: int, remaining_unplaced: List[Dict[str, Any]]) -> float:
+        if policy_mode == "fixed" and fixed_cap_gb is not None:
+            return fixed_cap_gb
+        if offset == 0:
+            return cap_gb
+        b = _get_bucket(offset)
+        p_rate, _, _ = compute_expiry_pressure_from_day(offset, b["used_gb"], remaining_unplaced)
+        t = round(max(usage_target_gb, p_rate), 4)
+        b["target_gb"] = max(float(b.get("target_gb") or 0.0), t)
+        return b["target_gb"]
+
+    # Receding-horizon water-filling placement across [0 .. max_offset]
+    for idx, item in enumerate(daily_candidates):
         amt = round(float(item.get("amount_gb") or 0.5), 4)
         max_offset = item["days_to_expire"] if item["days_to_expire"] is not None else 30
         max_offset = max(0, int(max_offset))
+        remaining_slice = daily_candidates[idx:]
 
         assigned_offset: Optional[int] = None
         for d in range(0, max_offset + 1):
             b = _get_bucket(d)
-            fits_cap = (b["used_gb"] + amt) <= (cap_gb + 1e-6)
-            single_oversize = (b["used_gb"] <= 1e-6) and (amt > cap_gb)
+            d_cap = _day_target(d, remaining_slice)
+            fits_cap = (b["used_gb"] + amt) <= (d_cap + 1e-6)
+            single_oversize = (b["used_gb"] <= 1e-6) and (amt > d_cap)
             if fits_cap or single_oversize:
                 assigned_offset = d
                 b["used_gb"] = round(b["used_gb"] + amt, 4)
+                b["target_gb"] = d_cap
                 b["items"].append(item)
                 break
 
         if assigned_offset is None:
-            # More daily pack volume expires within the window than cap_gb/day can absorb.
-            # Place on the least-loaded day in [0, max_offset] and flag cap_overflow.
-            best_d = min(range(0, max_offset + 1), key=lambda d: _get_bucket(d)["used_gb"])
+            # Discrete pack-size smoothing or fixed-cap overflow: place on the least-loaded day in [0, max_offset].
+            # When tied and today already had a redemption, prefer a future day to avoid redundant OTP prompts today.
+            def _load_key(d: int) -> Tuple[float, int, int]:
+                used = round(_get_bucket(d)["used_gb"], 4)
+                tie_today = (1 if (d == 0 and redeemed_daily_today_gb > 1e-6) else 0)
+                return (used, tie_today, d)
+
+            best_d = min(range(0, max_offset + 1), key=_load_key)
             b = _get_bucket(best_d)
+            d_cap = _day_target(best_d, remaining_slice)
             b["used_gb"] = round(b["used_gb"] + amt, 4)
+            b["target_gb"] = d_cap
             b["items"].append(item)
             assigned_offset = best_d
             item["cap_overflow"] = True
@@ -601,34 +747,42 @@ def evaluate_coupons(
         item["scheduled_day_offset"] = assigned_offset
 
         if assigned_offset == 0:
-            if item["cap_overflow"]:
+            if item["cap_overflow"] and policy_mode == "fixed":
                 item["action"] = "OVERFLOW_EXPIRING_TODAY"
                 item["priority"] = "medium"
                 item["reason"] = (
-                    f"今日已达日包上限 {cap_gb:.2f} GB，但该券临期/今晚过期（剩 {item['days_to_expire']} 天），"
-                    "为避免超出日上限未自动排入，可按今日实际用量决定是否额外核销。"
+                    f"今日已达固定上限 {cap_gb:.2f} GB，但该券临期/今晚过期（剩 {item['days_to_expire']} 天），"
+                    "为避免超出固定上限未自动排入，可按今日实际用量决定是否额外核销。"
                 )
                 hold_list.append(item)
             elif item["days_to_expire"] is not None and item["days_to_expire"] <= 1:
                 item["action"] = "URGENT_USE_TODAY"
                 item["priority"] = "high"
+                mode_lbl = f"动态目标 {cap_gb:.2f} GB/天" if policy_mode == "dynamic" else f"上限 {cap_gb:.2f} GB/天"
                 item["reason"] = (
-                    f"日包即将过期（剩 {item['days_to_expire']} 天），已排入今日日包配额（上限 {cap_gb:.2f} GB/天），建议今日核销！"
+                    f"日包即将过期（剩 {item['days_to_expire']} 天），已按{mode_lbl}排入今日核销清单，避免过期作废！"
                 )
                 batch_redeem_now.append(item)
             else:
                 item["action"] = "PACED_USE_TODAY"
                 item["priority"] = "medium"
-                item["reason"] = (
-                    f"按每日日包上限 {cap_gb:.2f} GB 错峰排期，今日安排核销（有效期至 {item['expires_at'] or '未知'}），避免临期扎堆用不完。"
-                )
+                if policy_mode == "dynamic":
+                    item["reason"] = (
+                        f"按动态日包目标 {cap_gb:.2f} GB/天（{pressure_reason}）排入今日核销"
+                        f"（有效期至 {item['expires_at'] or '未知'}），平滑消耗不浪费。"
+                    )
+                else:
+                    item["reason"] = (
+                        f"按固定日包上限 {cap_gb:.2f} GB/天 错峰排期，今日安排核销（有效期至 {item['expires_at'] or '未知'}）。"
+                    )
                 batch_redeem_now.append(item)
         else:
             item["action"] = "SCHEDULED_LATER"
             item["priority"] = "low"
             exp_txt = f"距过期还有 {item['days_to_expire']} 天" if item["days_to_expire"] is not None else "有效期未知"
+            mode_lbl = f"今日动态目标 {cap_gb:.2f} GB" if policy_mode == "dynamic" else f"固定上限 {cap_gb:.2f} GB/天"
             item["reason"] = (
-                f"今日日包配额已满（上限 {cap_gb:.2f} GB/天），已错峰排期至 {sched_date} 核销（{exp_txt}），避免当天用不完浪费。"
+                f"{mode_lbl} 已覆盖，已错峰排期至 {sched_date} 核销（{exp_txt}），避免当天用不完浪费。"
             )
             hold_list.append(item)
 
@@ -642,7 +796,9 @@ def evaluate_coupons(
             {
                 "date": sched_d,
                 "day_offset": offset,
+                "target_gb": round(float(b.get("target_gb") or cap_gb), 4),
                 "total_gb": round(sum(float(x.get("amount_gb") or 0.0) for x in b["items"]), 4),
+                "already_redeemed_gb": redeemed_daily_today_gb if offset == 0 else 0.0,
                 "coupons": [
                     {
                         "id": x["id"],
@@ -700,7 +856,8 @@ def evaluate_coupons(
         for s in daily_pack_schedule:
             c_ids = "+".join(f"#{c['id']}({c['coupon_name']})" for c in s["coupons"])
             sched_parts.append(f"{s['date']}({s['total_gb']:.2f}GB: {c_ids})")
-        lines.append(f"日包错峰排期（上限 {cap_gb:.2f} GB/天，今日已核销 {redeemed_daily_today_gb:.2f} GB）：{' → '.join(sched_parts)}")
+        mode_tag = f"动态目标 {cap_gb:.2f} GB/天" if policy_mode == "dynamic" else f"固定上限 {cap_gb:.2f} GB/天"
+        lines.append(f"日包错峰排期（{mode_tag}，今日已核销 {redeemed_daily_today_gb:.2f} GB）：{' → '.join(sched_parts)}")
     if hold_list:
         names = "、".join(
             (
@@ -721,7 +878,15 @@ def evaluate_coupons(
         "account_label": account,
         "traffic_forecast": forecast,
         "daily_pack_policy": {
+            "mode": policy_mode,
+            "driver": driver,
             "daily_cap_gb": cap_gb,
+            "effective_target_gb": cap_gb,
+            "fixed_cap_gb": fixed_cap_gb,
+            "expected_daily_burn_gb": expected_burn_gb,
+            "usage_target_gb": usage_target_gb,
+            "expiry_pressure_gb": expiry_pressure_gb,
+            "pressure_reason": pressure_reason,
             "redeemed_today_gb": redeemed_daily_today_gb,
             "remaining_cap_today_gb": round(max(0.0, cap_gb - redeemed_daily_today_gb), 4),
             "scheduled_today_gb": scheduled_today_daily_gb,
@@ -745,6 +910,17 @@ def cmd_account_set(args: argparse.Namespace) -> None:
     conn = connect_db(Path(args.db))
     ts = now_iso()
     existing = conn.execute("SELECT * FROM accounts WHERE account_label = ?", (args.account,)).fetchone()
+    mode_val: Optional[str] = getattr(args, "daily_mode", None)
+    cap_val: Optional[float] = args.daily_cap_gb
+    if cap_val is not None:
+        if cap_val <= 0:
+            mode_val = "auto"
+            cap_val = 0.0
+        elif mode_val is None:
+            mode_val = "fixed"
+    elif mode_val == "auto":
+        cap_val = 0.0
+
     if existing:
         conn.execute(
             """
@@ -752,25 +928,27 @@ def cmd_account_set(args: argparse.Namespace) -> None:
             SET phone_masked = COALESCE(?, phone_masked),
                 preferred_device = COALESCE(?, preferred_device),
                 fallback_device = COALESCE(?, fallback_device),
+                daily_pack_mode = COALESCE(?, daily_pack_mode),
                 daily_pack_cap_gb = COALESCE(?, daily_pack_cap_gb),
                 notes = COALESCE(?, notes),
                 updated_at = ?
             WHERE account_label = ?
             """,
-            (args.phone, args.device, args.fallback_device, args.daily_cap_gb, args.notes, ts, args.account),
+            (args.phone, args.device, args.fallback_device, mode_val, cap_val, args.notes, ts, args.account),
         )
     else:
         conn.execute(
             """
-            INSERT INTO accounts(account_label, phone_masked, preferred_device, fallback_device, daily_pack_cap_gb, notes, created_at, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO accounts(account_label, phone_masked, preferred_device, fallback_device, daily_pack_mode, daily_pack_cap_gb, notes, created_at, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 args.account,
                 args.phone or "",
                 args.device or "",
                 args.fallback_device or "",
-                args.daily_cap_gb if args.daily_cap_gb is not None else 1.0,
+                mode_val or "auto",
+                cap_val if cap_val is not None else 0.0,
                 args.notes or "",
                 ts,
                 ts,
@@ -1275,14 +1453,21 @@ def cmd_import(args: argparse.Namespace) -> None:
     ts = now_iso()
 
     for a in payload.get("accounts", []):
+        imp_mode = str(a.get("daily_pack_mode") or "auto").strip().lower()
+        imp_cap = float(a.get("daily_pack_cap_gb", 0.0) or 0.0)
+        if imp_mode not in ("auto", "fixed"):
+            imp_mode = "auto"
+        if imp_mode == "auto":
+            imp_cap = 0.0
         conn.execute(
             """
-            INSERT INTO accounts(account_label, phone_masked, preferred_device, fallback_device, daily_pack_cap_gb, notes, created_at, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO accounts(account_label, phone_masked, preferred_device, fallback_device, daily_pack_mode, daily_pack_cap_gb, notes, created_at, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(account_label) DO UPDATE SET
                 phone_masked = excluded.phone_masked,
                 preferred_device = excluded.preferred_device,
                 fallback_device = excluded.fallback_device,
+                daily_pack_mode = excluded.daily_pack_mode,
                 daily_pack_cap_gb = excluded.daily_pack_cap_gb,
                 notes = excluded.notes,
                 updated_at = excluded.updated_at
@@ -1292,7 +1477,8 @@ def cmd_import(args: argparse.Namespace) -> None:
                 a.get("phone_masked", ""),
                 a.get("preferred_device", ""),
                 a.get("fallback_device", ""),
-                float(a.get("daily_pack_cap_gb", 1.0) or 1.0),
+                imp_mode,
+                imp_cap,
                 a.get("notes", ""),
                 a.get("created_at", ts),
                 a.get("updated_at", ts),
@@ -1388,7 +1574,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--phone", help="Masked phone number (e.g. 138****0000)")
     sp.add_argument("--device", help="Preferred ADB device serial")
     sp.add_argument("--fallback-device", help="Fallback ADB device serial")
-    sp.add_argument("--daily-cap-gb", type=float, default=None, help="Max daily-pack GB to activate per day (default 1.0)")
+    sp.add_argument("--daily-mode", choices=["auto", "fixed"], default=None, help="Daily-pack quota mode: 'auto' (dynamic adaptive, default) or 'fixed'")
+    sp.add_argument("--daily-cap-gb", type=float, default=None, help="Fixed daily-pack GB cap (set 0 to enable dynamic auto mode)")
     sp.add_argument("--notes", help="Optional notes")
     sp.set_defaults(func=cmd_account_set)
 

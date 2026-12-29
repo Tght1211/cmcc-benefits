@@ -426,13 +426,16 @@ async function markRedeemed(id) {
 
 async function updateDailyCap(val) {
   const cap = parseFloat(val);
-  if (!cap || cap <= 0) return;
+  if (Number.isNaN(cap) || cap < 0) return;
+  const mode = cap <= 0 ? 'auto' : 'fixed';
   const r = await api('/api/settings/daily-cap', {
     method:'POST', headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({account: currentAccount, daily_cap_gb: cap})
+    body:JSON.stringify({account: currentAccount, daily_pack_mode: mode, daily_cap_gb: cap})
   });
-  if (r.ok) { toast(`每日日包上限已设为 ${cap.toFixed(1)} GB`); refresh(); }
-  else { toast(r.error || '更新失败'); }
+  if (r.ok) {
+    toast(mode === 'auto' ? '已切换为动态自适应日包配额' : `已设为固定日包上限 ${cap.toFixed(1)} GB/天`);
+    refresh();
+  } else { toast(r.error || '更新失败'); }
 }
 
 async function logout() {
@@ -484,7 +487,8 @@ async function refresh() {
 
     const redeem = data.plan.batch_redeem_now || [];
     const hold = data.plan.hold_list || [];
-    const policy = data.plan.daily_pack_policy || {daily_cap_gb: 1.0, redeemed_today_gb: 0};
+    const policy = data.plan.daily_pack_policy || {mode: 'dynamic', daily_cap_gb: 1.0, redeemed_today_gb: 0};
+    const isDynamic = (policy.mode || 'dynamic') === 'dynamic';
     const sched = data.plan.daily_pack_schedule || [];
     document.getElementById('coupon-summary').textContent = `今日核销 ${redeem.length} · 排期/暂存 ${hold.length}`;
 
@@ -494,17 +498,29 @@ async function refresh() {
       ? '<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;">' + sched.map(s => {
           const names = s.coupons.map(c => `#${c.id} ${esc(c.coupon_name)}`).join(' + ');
           const isToday = s.day_offset === 0;
-          return `<span class="badge ${isToday?'b-med':'b-low'}" title="${names}">${s.date.slice(5)}${isToday?'(今日)':''} · ${s.total_gb.toFixed(2)}GB</span>`;
+          const tgt = s.target_gb ? ` / 目标${Number(s.target_gb).toFixed(2)}GB` : '';
+          return `<span class="badge ${isToday?'b-med':'b-low'}" title="${names}${tgt}">${s.date.slice(5)}${isToday?'(今日)':''} · ${s.total_gb.toFixed(2)}GB</span>`;
         }).join('') + '</div>'
       : '<div class="sub" style="margin-top:4px;">当前无待排期的日包券</div>';
-    const capOpts = [0.5, 1.0, 1.5, 2.0].map(v => `<option value="${v}" ${Math.abs(policy.daily_cap_gb - v) < 0.05 ? 'selected' : ''}>${v.toFixed(1)} GB/天</option>`).join('');
+    const fixedChoices = [1.0, 1.5, 2.0, 3.0];
+    const capOpts = [
+      `<option value="0" ${isDynamic ? 'selected' : ''}>⚡ 动态自适应（推荐）</option>`,
+      ...fixedChoices.map(v => `<option value="${v}" ${!isDynamic && Math.abs((policy.fixed_cap_gb || policy.daily_cap_gb) - v) < 0.05 ? 'selected' : ''}>固定 ${v.toFixed(1)} GB/天</option>`)
+    ].join('');
+    const modeHeadline = isDynamic
+      ? `⚡ 今日动态日包目标：<b>${Number(policy.daily_cap_gb || 0).toFixed(2)} GB/天</b>（今日已核销 ${Number(policy.redeemed_today_gb || 0).toFixed(2)} GB）`
+      : `📅 固定日包上限：<b>${Number(policy.daily_cap_gb || 0).toFixed(2)} GB/天</b>（今日已核销 ${Number(policy.redeemed_today_gb || 0).toFixed(2)} GB）`;
+    const reasonHtml = policy.pressure_reason
+      ? `<div class="sub" style="margin-top:5px;">${esc(policy.pressure_reason)}</div>`
+      : '';
     policyBar.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-        <span>📅 日包错峰上限：<b>${policy.daily_cap_gb.toFixed(2)} GB/天</b>（今日已核销 ${policy.redeemed_today_gb.toFixed(2)} GB）</span>
+        <span>${modeHeadline}</span>
         <select onchange="updateDailyCap(this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid #334155;background:#091020;color:#fff;font-size:12px;">
           ${capOpts}
         </select>
       </div>
+      ${reasonHtml}
       ${schedHtml}`;
 
     const typeLbl = {monthly_pool:'月包/流量池', free_bill:'免费话费兑换券', daily_pack:'日包(当天有效)', short_pack:'短期包'};
@@ -837,22 +853,33 @@ class CmccWebHandler(BaseHTTPRequestHandler):
 
         if path == "/api/settings/daily-cap":
             account = str(body.get("account") or "default").strip()
+            mode_in = str(body.get("daily_pack_mode") or "").strip().lower()
+            raw_cap = body.get("daily_cap_gb")
             try:
-                cap = float(body.get("daily_cap_gb"))
+                cap = float(raw_cap) if raw_cap is not None else 0.0
             except (TypeError, ValueError):
-                cap = 0.0
-            if cap <= 0 or cap > 20:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "每日日包上限需在 0 ~ 20 GB 之间"})
+                cap = -1.0
+            if mode_in == "auto" or cap == 0.0:
+                new_mode = "auto"
+                new_cap = 0.0
+            elif 0.0 < cap <= 50.0:
+                new_mode = "fixed"
+                new_cap = round(cap, 4)
+            else:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请传 0（动态自适应）或 0 ~ 50 GB 之间的固定上限"})
                 return
             conn = ledger.connect_db(db_path)
             ledger.ensure_account(conn, account)
             conn.execute(
-                "UPDATE accounts SET daily_pack_cap_gb = ?, updated_at = ? WHERE account_label = ?",
-                (round(cap, 4), ledger.now_iso(), account),
+                "UPDATE accounts SET daily_pack_mode = ?, daily_pack_cap_gb = ?, updated_at = ? WHERE account_label = ?",
+                (new_mode, new_cap, ledger.now_iso(), account),
             )
             conn.commit()
             conn.close()
-            self._send_json(HTTPStatus.OK, {"ok": True, "account": account, "daily_pack_cap_gb": round(cap, 4)})
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "account": account, "daily_pack_mode": new_mode, "daily_pack_cap_gb": new_cap},
+            )
             return
 
         if path == "/api/coupons/redeem":

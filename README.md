@@ -17,7 +17,10 @@
    - 基于近 7 天真实日均消耗计算月底预计所需流量，提前预警结余或流量缺口。
 3. **智能卡券决策引擎（月包即用 vs 日包错峰）**
    - **月包 / 非日包（`monthly_pool`）与免费话费兑换券（`free_bill`）**：领到即安排核销；月底最后 1–2 天若剩余通用流量充裕且券跨月有效，自动延迟至下月 1 号以防清零。
-   - **流量日包（`daily_pack`）**：按**最早到期优先 + 每日上限（默认 `1.0 GB/天`，支持命令行与 Web 端实时调整）**自动错峰排期，避免临期扎堆激活造成浪费。
+   - **流量日包（`daily_pack`）**：采用**动态自适应滑窗错峰引擎（无固定 1G/2G 硬限制）**，每日自动综合两股力量计算当日目标额度 `max(流量消耗需求, 临期日包均摊压力)`：
+     - **流量消耗因子**：融合近 7 日日均与昨日最新消耗（`0.65×均耗 + 0.35×昨日`）；当月底结余偏紧或出现缺口告警时自动上浮承接比例，流量充裕且低耗日则自然回落不浪费。
+     - **临期均摊因子**：对所有即将到期的日包按截止日期窗口计算最小均摊速率（`窗口内待到期总量 / 剩余天数`），多张日包临期时自动抬升每日配额平滑消化，绝不拖到最后一天作废。
+     - 也保留可选手动固定上限模式（`--daily-cap-gb <GB>`，传 `0` 或 Web 端选「动态自适应」即可恢复默认动态模式）。
    - **付费充值券（`bill_coupon`）**：如充值立减券/加赠券，仅记录追踪，绝不自动付款充值。
 4. **零依赖 Web 控制台 & 手机远程填验证码桥接**
    - 纯 Python 3 标准库实现（`scripts/cmcc_web.py`），可安全挂在 FRP / Cloudflare Tunnel / Tailscale / Nginx 后方。
@@ -81,13 +84,13 @@ ln -s ~/cmcc-benefits ~/.codex/skills/cmcc-benefits
 # 初始化数据库
 python3 ~/cmcc-benefits/scripts/cmcc_ledger.py init
 
-# 绑定脱敏手机号与优先/备用 ADB 设备序列号（可通过 `adb devices` 查看）
+# 绑定脱敏手机号与优先/备用 ADB 设备序列号（默认启用动态自适应日包配额）
 python3 ~/cmcc-benefits/scripts/cmcc_ledger.py account-set \
   --account default \
   --phone "138****0000" \
   --device "<无线或USB设备序列号>" \
   --fallback-device "<备用USB设备序列号>" \
-  --daily-cap-gb 1.0
+  --daily-mode auto
 
 # 检查设备在线状态
 python3 ~/cmcc-benefits/scripts/cmcc_device.py resolve-device --account default
@@ -127,8 +130,9 @@ python3 ~/cmcc-benefits/scripts/cmcc_ledger.py plan-coupons --account default
 # 查看历史执行记录、流量快照与卡券
 python3 ~/cmcc-benefits/scripts/cmcc_ledger.py history --account default --limit 20
 
-# 调整每日日包核销上限（例如改为 2.0 GB/天）
-python3 ~/cmcc-benefits/scripts/cmcc_ledger.py account-set --account default --daily-cap-gb 2.0
+# 切换动态自适应模式（默认）或临时指定固定上限
+python3 ~/cmcc-benefits/scripts/cmcc_ledger.py account-set --account default --daily-mode auto
+# python3 ~/cmcc-benefits/scripts/cmcc_ledger.py account-set --account default --daily-cap-gb 2.0
 
 # 手动标记卡券已核销
 python3 ~/cmcc-benefits/scripts/cmcc_ledger.py mark-redeemed --coupon-id 1
